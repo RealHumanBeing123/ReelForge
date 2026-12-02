@@ -1689,18 +1689,23 @@ impl Project {
 
     /// Copy of the project covering only `a..b` (for exporting between the in and out points).
     pub fn range(&self, a: f64, b: f64) -> Project {
-        let mut p = self.window_from(a);
-        let len = (b - a).max(0.05);
+        self.window_from(a).truncated((b - a).max(0.05))
+    }
+
+    /// Keep only the first `len` seconds (clips are cut at `len`; a cut clip does not fade out
+    /// there because it carries on past the cut).
+    pub fn truncated(mut self, len: f64) -> Project {
+        let p = &mut self;
         p.clips.retain(|c| c.start < len - EPS);
+        let media: Vec<(u64, MediaKind)> = p.media.iter().map(|m| (m.id, m.kind)).collect();
         for c in p.clips.iter_mut() {
             if c.end() > len {
                 let cut = c.end() - len;
-                let still = c.freeze || c.generated() || self.media(c.media_id).map_or(true, |m| m.kind == MediaKind::Image);
+                let still = c.freeze || c.generated() || media.iter().find(|m| m.0 == c.media_id).map_or(true, |m| m.1 == MediaKind::Image);
                 if c.reverse && !still {
                     c.in_point += cut * c.speed;
                 }
                 c.duration = len - c.start;
-                // the clip carries on past this cut, so it must not fade out here
                 c.transition_out = Transition::default();
                 c.audio_fade_out = 0.0;
             }
@@ -1708,7 +1713,7 @@ impl Project {
         p.subtitles.retain(|s| s.start < len);
         p.mark_in = None;
         p.mark_out = None;
-        p
+        self
     }
 
     /// Replace media paths with proxies (preview only) when proxies are on.

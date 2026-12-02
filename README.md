@@ -23,7 +23,8 @@ The release build uses full link-time optimisation, so the last step (compiling 
 
 ### Editing
 - **Import:** file dialog, multi-select, or drag files onto the window. Video, audio and images.
-- **Timeline:** multiple tracks (higher track = on top), drag clips from the bin, move, trim edges, split, delete, snapping, mute/hide per track, zoom (Ctrl+wheel or the Zoom slider), and a **horizontal scrollbar** above the tracks: drag the thumb or click the bar to jump anywhere on the timeline (a red tick shows the playhead). Shift+wheel also scrolls.
+- **Timeline:** multiple tracks (higher track = on top), drag clips from the bin, move, trim edges, split, delete, snapping, mute/hide per track, zoom (Ctrl+wheel or the Zoom slider), and a **horizontal scrollbar** above the tracks: drag the thumb or click the bar to jump anywhere on the timeline (a red tick shows the playhead). Shift+wheel also scrolls. Zoom out far enough to see about six hours across the timeline.
+  - **Select several clips:** drag a box on empty timeline space to select every clip it touches (hold Shift to add to the selection), or Shift+click clips. Drag any selected clip to move them all together (they keep their spacing, and stop at unselected clips instead of overlapping), or press Delete to remove them all.
 - **Track collision rules:**
   - Clips on the **same track never overlap**. Dragging a clip onto another slides it to the nearest free spot, trimming stops at the neighbouring clip, and dropping from the media bin lands in the nearest gap.
   - Clips on **different tracks can overlap freely**. They are layered (upper track on top) and their audio is mixed.
@@ -103,7 +104,7 @@ Both recorders offer the same encoding options as Export: container, resolution,
 - Files are auto-named in `Videos\ReelForge Recordings` unless you choose a location. Finished recordings are imported into the media bin and, optionally, added to the timeline at the playhead.
 
 ### Export
-MP4 / MKV / MOV / WebM; H.264, H.265, VP9, AV1, ProRes, plus NVENC / AMF / QSV hardware encoders; AAC, MP3, Opus, Vorbis, FLAC, PCM. Resolutions 480p to 2160p (4K), frame rate, video bitrate (or constant quality), audio bitrate, encoder speed, size estimate, progress bar, cancel.
+MP4 / MKV / MOV / WebM; H.264, H.265, VP9, AV1, ProRes, plus NVENC / AMF / QSV hardware encoders; AAC, MP3, Opus, Vorbis, FLAC, PCM. Resolutions 480p to 2160p (4K) or a **custom width x height**, frame rate, video bitrate (or constant quality), audio bitrate, encoder speed, size estimate, progress bar, cancel. Tick **No audio** to render a silent video with no audio track.
 
 - **Export presets:** pick YouTube 1080p / 4K, Instagram / TikTok, X / Twitter, Vimeo, small file, Web (WebM VP9), Broadcast (1080p25, -23 LUFS) or Archive (ProRes). A preset sets format, size, frame rate, codec, bitrate and loudness target. Use **Save as preset** to keep your own (stored in `%APPDATA%\ReelForge\config.json`). For vertical platforms, set the canvas to 9:16 first.
 - **Render time estimate:** while exporting you see the elapsed time and an estimate of the time left. When it finishes, ReelForge reports how long it took and remembers how fast your PC rendered. The next time you open the Export window it shows an estimated render time scaled to the chosen resolution, frame rate and length. It is a guide only: codec, effects and hardware encoders change real speed.
@@ -124,7 +125,7 @@ MP4 / MKV / MOV / WebM; H.264, H.265, VP9, AV1, ProRes, plus NVENC / AMF / QSV h
 | , / . | Insert / overwrite selected media |
 | J / K / L | Shuttle slower / pause / faster |
 | Y / U | Source monitor / video scopes |
-| Del | Delete selected clip |
+| Del | Delete selected clip(s) |
 | Left / Right | Step one frame |
 | Home / End | Jump to start / end |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
@@ -160,6 +161,8 @@ MP4 / MKV / MOV / WebM; H.264, H.265, VP9, AV1, ProRes, plus NVENC / AMF / QSV h
 - The title box outline on the preview is an estimate of the text size; FFmpeg does the real layout. Wrapping inside a fixed-width box uses an average character width, so line breaks can differ slightly from a true font measurement.
 - Opacity keyframes use FFmpeg's `geq` filter, which is slow at 4K. Prefer a fade transition when you only need a fade.
 - No audio transitions or effects beyond fades; no on-canvas dragging of clips.
+- **Very large timelines:** Windows limits a command line to 32,767 characters. ReelForge moves the filter graph into a file, and if hundreds of clips still do not fit, export is rendered in sections and joined (fades and transitions that straddle a section boundary are cut there). Playback of such a timeline plays as much as fits, then stops.
+- A custom export size with a different shape from the project fits the picture inside with black bars; the preview still shows the project's own shape.
 - **Render farm and RAW converter** are new and untested on real networks and real RAW tools. Joined farm renders can have a tiny audio discontinuity at part boundaries. A part left in 'rendering' because a machine was switched off needs its `.claim` file deleted by hand.
 - **Multicam sync** needs the cameras to have recorded the same sound; it compares from the start of each source file. Particle and watch-folder features are new and have had little real-world use.
 - Export builds one FFmpeg command; very large timelines (hundreds of clips) can hit the Windows command-line length limit.

@@ -51,6 +51,9 @@ enum GridMode {
     Voice,
 }
 
+/// Furthest the timeline can be zoomed out (pixels per second): about 6 hours across a 1000 px lane.
+const MIN_PPS: f32 = 0.05;
+
 const MEDIA_EXTS: &[&str] = &[
     // video
     "mp4", "m4v", "mov", "mkv", "avi", "wmv", "webm", "flv", "mpg", "mpeg", "ts", "mts", "m2ts", "3gp", "ogv", "gif", "mxf", "dv", "vob",
@@ -73,6 +76,8 @@ struct ClipDrag {
     orig: Clip,
     kind: DragKind,
     accum: f64,
+    /// Every clip moving together when several are selected (empty for a single clip).
+    group: Vec<Clip>,
 }
 
 pub struct ReelForge {
@@ -98,6 +103,11 @@ pub struct ReelForge {
     lane_left: f32,
     track_rects: Vec<(usize, Rect)>,
     clip_drag: Option<ClipDrag>,
+    /// Clips picked with the selection box or shift-click (two or more; otherwise empty).
+    multi: std::collections::HashSet<u64>,
+    /// Selection box being dragged on the timeline: (start, current) screen positions.
+    marquee: Option<(Pos2, Pos2)>,
+    marquee_add: bool,
     drag_media: Option<u64>,
 
     thumbs: HashMap<u64, TextureHandle>,
@@ -202,6 +212,9 @@ impl ReelForge {
             lane_left: 0.0,
             track_rects: vec![],
             clip_drag: None,
+            multi: Default::default(),
+            marquee: None,
+            marquee_add: false,
             drag_media: None,
             thumbs: HashMap::new(),
             thumb_tx,
@@ -310,6 +323,8 @@ impl ReelForge {
                 self.selected = None;
             }
         }
+        let alive: std::collections::HashSet<u64> = self.project.clips.iter().map(|c| c.id).collect();
+        self.multi.retain(|id| alive.contains(id));
         self.preview_dirty = true;
     }
 
@@ -413,6 +428,15 @@ impl ReelForge {
     }
 
     fn delete_selected(&mut self) {
+        if !self.multi.is_empty() {
+            self.push_undo();
+            for id in std::mem::take(&mut self.multi) {
+                self.project.remove_clip(id);
+            }
+            self.selected = None;
+            self.preview_dirty = true;
+            return;
+        }
         if let Some(id) = self.selected.take() {
             self.push_undo();
             self.project.remove_clip(id);
@@ -766,7 +790,7 @@ impl ReelForge {
             (Some(a), Some(b)) if settings.use_range && (b - a).abs() > 0.05 => self.project.range(a.min(b), a.max(b)),
             _ => self.project.clone(),
         };
-        let (ow, oh) = self.project.output_size(settings.short_side);
+        let (ow, oh) = settings.out_size(&self.project);
         self.render_work = ow as f64 * oh as f64 * settings.fps.max(1) as f64 * to_render.duration();
         self.render_started = Some(Instant::now());
         let (rx, c) = render::start(ctx.clone(), to_render, settings);
@@ -1792,7 +1816,7 @@ impl ReelForge {
                 if ui.button("Split (S)").clicked() {
                     self.split_at_playhead();
                 }
-                if ui.add_enabled(self.selected.is_some(), egui::Button::new("Delete")).clicked() {
+                if ui.add_enabled(self.selected.is_some() || !self.multi.is_empty(), egui::Button::new("Delete")).clicked() {
                     self.delete_selected();
                 }
                 ui.separator();
@@ -1804,7 +1828,7 @@ impl ReelForge {
                     self.project.add_track();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Slider::new(&mut self.pps, 4.0..=600.0).logarithmic(true).show_value(false));
+                    ui.add(egui::Slider::new(&mut self.pps, MIN_PPS..=600.0).logarithmic(true).show_value(false));
                     ui.label("Zoom");
                 });
             });
@@ -1874,7 +1898,7 @@ impl ReelForge {
         if ui.rect_contains_pointer(rect) {
             let (zoom, sx, shift, sy) = ui.input(|i| (i.zoom_delta(), i.raw_scroll_delta.x, i.modifiers.shift, i.raw_scroll_delta.y));
             if zoom != 1.0 {
-                self.pps = (self.pps * zoom).clamp(4.0, 600.0);
+                self.pps = (self.pps * zoom).clamp(MIN_PPS, 600.0);
             }
             let dx = if shift { sy } else { sx };
             if dx != 0.0 {
@@ -1895,15 +1919,15 @@ impl ReelForge {
         // ruler
         let ruler = Rect::from_min_max(Pos2::new(lane_left, rect.top()), Pos2::new(rect.right(), rect.top() + RULER_H));
         painter.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + RULER_H)), 0.0, Color32::from_rgb(38, 40, 45));
-        let steps = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
-        let step = steps.iter().copied().find(|s| s * pps >= 80.0).unwrap_or(600.0);
+        let steps = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 14400.0, 28800.0, 57600.0];
+        let step = steps.iter().copied().find(|s| s * pps >= 80.0).unwrap_or(57600.0);
         let first = (scroll / step).floor() * step;
         let mut t = first;
         while tx(t, scroll) < rect.right() {
             let x = tx(t, scroll);
             if x >= lane_left {
                 lane_painter.line_segment([Pos2::new(x, ruler.bottom() - 8.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0_f32, Color32::GRAY));
-                lane_painter.text(Pos2::new(x + 3.0, ruler.top() + 8.0), Align2::LEFT_CENTER, fmt_time(t), FontId::monospace(10.0), Color32::GRAY);
+                lane_painter.text(Pos2::new(x + 3.0, ruler.top() + 8.0), Align2::LEFT_CENTER, if step >= 60.0 { util::fmt_hms(t) } else { fmt_time(t) }, FontId::monospace(10.0), Color32::GRAY);
             }
             t += step;
         }
@@ -1980,10 +2004,24 @@ impl ReelForge {
 
         // click on empty lane area deselects
         let lanes_rect = Rect::from_min_max(Pos2::new(lane_left, rect.top() + RULER_H), rect.max);
-        let lane_resp = ui.interact(lanes_rect, egui::Id::new("lanes"), Sense::click());
+        let lane_resp = ui.interact(lanes_rect, egui::Id::new("lanes"), Sense::click_and_drag());
         if lane_resp.clicked() {
             self.selected = None;
+            self.multi.clear();
         }
+        // dragging on empty lane space draws a selection box
+        if lane_resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                self.marquee = Some((p, p));
+                self.marquee_add = ui.input(|i| i.modifiers.shift);
+            }
+        }
+        if let Some(m) = self.marquee.as_mut() {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                m.1 = Pos2::new(p.x.clamp(lanes_rect.left(), lanes_rect.right()), p.y.clamp(lanes_rect.top(), lanes_rect.bottom()));
+            }
+        }
+        let mut clip_rects: Vec<(u64, Rect)> = vec![];
 
         // clips
         let snapshot: Vec<Clip> = self.project.clips.clone();
@@ -1996,7 +2034,7 @@ impl ReelForge {
                 continue;
             }
             let Some(m) = self.media_for(c) else { continue };
-            let sel = self.selected == Some(c.id);
+            let sel = self.selected == Some(c.id) || self.multi.contains(&c.id);
             let base = if c.particles.is_some() {
                 Color32::from_rgb(60, 150, 160)
             } else if c.title.is_some() {
@@ -2066,6 +2104,7 @@ impl ReelForge {
             lane_painter.rect_stroke(r, 4.0, Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { Color32::from_rgb(255, 210, 80) } else { Color32::from_black_alpha(120) }));
 
             let vis = r.intersect(lanes_rect);
+            clip_rects.push((c.id, vis));
             if vis.width() < 2.0 {
                 continue;
             }
@@ -2077,8 +2116,22 @@ impl ReelForge {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
 
-            if body.clicked() || body.drag_started() || lh.drag_started() || rh.drag_started() {
+            let shift = ui.input(|i| i.modifiers.shift);
+            if body.clicked() && shift {
+                // shift-click adds or removes a clip from the group
+                if let Some(s) = self.selected.take() {
+                    self.multi.insert(s);
+                }
+                if !self.multi.remove(&c.id) {
+                    self.multi.insert(c.id);
+                }
+                if self.multi.len() == 1 {
+                    self.selected = self.multi.iter().next().copied();
+                    self.multi.clear();
+                }
+            } else if (body.clicked() || body.drag_started() || lh.drag_started() || rh.drag_started()) && !(self.multi.contains(&c.id) && body.drag_started()) {
                 self.selected = Some(c.id);
+                self.multi.clear();
             }
             let kind = if lh.drag_started() {
                 Some(DragKind::TrimL)
@@ -2091,7 +2144,8 @@ impl ReelForge {
             };
             if let Some(kind) = kind {
                 self.push_undo();
-                self.clip_drag = Some(ClipDrag { orig: c.clone(), kind, accum: 0.0 });
+                let group: Vec<Clip> = if kind == DragKind::Move && self.multi.contains(&c.id) { snapshot.iter().filter(|x| self.multi.contains(&x.id)).cloned().collect() } else { vec![] };
+                self.clip_drag = Some(ClipDrag { orig: c.clone(), kind, accum: 0.0, group });
             }
 
             let active = (self.clip_drag.as_ref().map(|d| d.orig.id) == Some(c.id)) && (lh.dragged() || rh.dragged() || body.dragged());
@@ -2101,6 +2155,33 @@ impl ReelForge {
             }
             if lh.drag_stopped() || rh.drag_stopped() || body.drag_stopped() {
                 self.finish_drag();
+            }
+        }
+
+        // selection box: draw it, and on release pick every clip it touches
+        if let Some((a, b)) = self.marquee {
+            let box_rect = Rect::from_two_pos(a, b);
+            painter.rect_filled(box_rect, 0.0, Color32::from_rgba_unmultiplied(90, 160, 255, 40));
+            painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(120, 180, 255)));
+            if lane_resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                self.marquee = None;
+                let mut hits: Vec<u64> = clip_rects.iter().filter(|(_, r)| r.width() > 0.0 && r.intersects(box_rect)).map(|(id, _)| *id).collect();
+                if self.marquee_add {
+                    hits.extend(self.multi.iter().copied());
+                    hits.extend(self.selected);
+                }
+                hits.sort_unstable();
+                hits.dedup();
+                self.multi.clear();
+                match hits.len() {
+                    0 => self.selected = None,
+                    1 => self.selected = Some(hits[0]),
+                    n => {
+                        self.selected = None;
+                        self.multi = hits.into_iter().collect();
+                        self.status = format!("{n} clips selected. Drag one to move them together, or press Delete.");
+                    }
+                }
             }
         }
 
@@ -2155,6 +2236,11 @@ impl ReelForge {
         let is_image = m.kind == MediaKind::Image;
         self.preview_dirty = true;
 
+        let group = self.clip_drag.as_ref().map(|d| d.group.clone()).unwrap_or_default();
+        if kind == DragKind::Move && group.len() > 1 {
+            self.move_group(&group, &orig, acc, pointer);
+            return;
+        }
         match kind {
             DragKind::Move => {
                 let raw = (orig.start + acc).max(0.0);
@@ -2214,8 +2300,39 @@ impl ReelForge {
         }
     }
 
+    /// Move several clips together by the same time and track offset. A position that would put
+    /// a moved clip on top of an unselected clip on the same track is skipped, so the group stops
+    /// at the obstacle instead of overlapping it.
+    fn move_group(&mut self, group: &[Clip], primary: &Clip, acc: f64, pointer: Option<Pos2>) {
+        let first = group.iter().map(|c| c.start).fold(f64::MAX, f64::min);
+        let snapped = self.snap((primary.start + acc).max(0.0), primary.duration, primary.id);
+        let dt = (snapped - primary.start).max(-first);
+        let n = self.project.tracks.len() as i64;
+        let target = pointer.and_then(|p| self.track_rects.iter().find(|(_, r)| p.y >= r.top() && p.y < r.bottom()).map(|(t, _)| *t as i64)).unwrap_or(primary.track as i64);
+        let (lo, hi) = (group.iter().map(|c| c.track as i64).min().unwrap_or(0), group.iter().map(|c| c.track as i64).max().unwrap_or(0));
+        let dtr = (target - primary.track as i64).clamp(-lo, n - 1 - hi);
+        let ids: Vec<u64> = group.iter().map(|c| c.id).collect();
+        let blocked = group.iter().any(|g| {
+            let (s, t) = (g.start + dt, (g.track as i64 + dtr) as usize);
+            self.project.clips.iter().any(|o| !ids.contains(&o.id) && o.track == t && s < o.end() - 1e-6 && o.start < s + g.duration - 1e-6)
+        });
+        if blocked {
+            return;
+        }
+        for g in group {
+            if let Some(c) = self.project.clip_mut(g.id) {
+                c.start = g.start + dt;
+                c.track = (g.track as i64 + dtr) as usize;
+            }
+        }
+    }
+
     fn finish_drag(&mut self) {
         if let Some(d) = self.clip_drag.take() {
+            if d.group.len() > 1 {
+                self.preview_dirty = true;
+                return;
+            }
             if let Some(c) = self.project.clip(d.orig.id).cloned() {
                 if self.project.overlaps(c.track, c.start, c.duration, Some(c.id)) {
                     if let Some(cm) = self.project.clip_mut(c.id) {
@@ -2543,7 +2660,7 @@ impl ReelForge {
         let mut cancel = false;
         let mut batch_go: Option<Vec<render::ExportPreset>> = None;
         let rendering = self.render_rx.is_some();
-        let (ow, oh) = self.project.output_size(self.settings.short_side);
+        let (ow, oh) = self.settings.out_size(&self.project);
         let dur = self.project.duration();
 
         egui::Window::new("Export video").open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
@@ -2761,19 +2878,40 @@ fn settings_grid(ui: &mut egui::Ui, s: &mut RenderSettings, mode: GridMode, dims
                 ui.end_row();
 
                 ui.label("Resolution");
-                let res_label = RESOLUTIONS.iter().find(|r| r.1 == s.short_side).map(|r| r.0).unwrap_or(if s.short_side == 0 { "Native (capture size)" } else { "Custom" });
+                let res_label = if s.custom_size.is_some() { "Custom" } else { RESOLUTIONS.iter().find(|r| r.1 == s.short_side).map(|r| r.0).unwrap_or(if s.short_side == 0 { "Native (capture size)" } else { "Custom" }) };
                 let shown = if mode == GridMode::Export { format!("{res_label}  ({} x {})", dims.0, dims.1) } else { res_label.to_string() };
                 egui::ComboBox::from_id_salt("res").selected_text(shown).show_ui(ui, |ui| {
                     if mode == GridMode::Screen {
                         ui.selectable_value(&mut s.short_side, 0, "Native (capture size)");
                     }
                     for (label, v) in RESOLUTIONS {
-                        if ui.selectable_value(&mut s.short_side, v, label).clicked() {
+                        if ui.selectable_label(s.custom_size.is_none() && s.short_side == v, label).clicked() {
+                            s.short_side = v;
+                            s.custom_size = None;
                             s.video_kbps = render::suggested_bitrate_kbps(v);
                         }
                     }
+                    if mode == GridMode::Export && ui.selectable_label(s.custom_size.is_some(), "Custom size...").clicked() && s.custom_size.is_none() {
+                        s.custom_size = Some((dims.0.max(16), dims.1.max(16)));
+                    }
                 });
                 ui.end_row();
+
+                if mode == GridMode::Export {
+                    if let Some((w, h)) = s.custom_size.as_mut() {
+                        ui.label("Width x height");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(w).range(16..=16384).speed(2.0).suffix(" px"));
+                            ui.label("x");
+                            ui.add(egui::DragValue::new(h).range(16..=16384).speed(2.0).suffix(" px"));
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(egui::RichText::new("Sizes are rounded down to even numbers. If the shape differs from your project's, pictures are fitted inside it with black bars.").weak().size(11.0));
+                        ui.end_row();
+                        // keep the suggested bitrate in step with the new size
+                    }
+                }
 
                 ui.label("Frame rate");
                 egui::ComboBox::from_id_salt("rfps").selected_text(format!("{} fps", s.fps)).show_ui(ui, |ui| {
@@ -2825,6 +2963,12 @@ fn settings_grid(ui: &mut egui::Ui, s: &mut RenderSettings, mode: GridMode, dims
                 ui.end_row();
             }
 
+            if mode == GridMode::Export {
+                ui.label("Sound");
+                ui.checkbox(&mut s.no_audio, "No audio (silent video, no audio track)");
+                ui.end_row();
+            }
+            let audio_off = mode == GridMode::Export && s.no_audio;
             ui.label("Audio codec");
             let codecs: Vec<AudioCodec> = if mode == GridMode::Voice { AudioCodec::ALL.to_vec() } else { s.container.audio_codecs().to_vec() };
             egui::ComboBox::from_id_salt("ac").selected_text(s.acodec.label()).show_ui(ui, |ui| {
@@ -2838,7 +2982,7 @@ fn settings_grid(ui: &mut egui::Ui, s: &mut RenderSettings, mode: GridMode, dims
             });
             ui.end_row();
 
-            if s.acodec.uses_bitrate() {
+            if s.acodec.uses_bitrate() && !audio_off {
                 ui.label("Audio bitrate");
                 egui::ComboBox::from_id_salt("ab").selected_text(format!("{} kbps", s.audio_kbps)).show_ui(ui, |ui| {
                     for b in [64, 96, 128, 160, 192, 256, 320, 384, 512] {
@@ -2851,7 +2995,7 @@ fn settings_grid(ui: &mut egui::Ui, s: &mut RenderSettings, mode: GridMode, dims
 
         if mode == GridMode::Export {
             let vk = if s.vcodec.uses_bitrate() && s.rate_control == RateControl::Bitrate { s.video_kbps as f64 } else { 0.0 };
-            let ak = if s.acodec.uses_bitrate() { s.audio_kbps as f64 } else { 0.0 };
+            let ak = if s.acodec.uses_bitrate() && !s.no_audio { s.audio_kbps as f64 } else { 0.0 };
             if vk > 0.0 {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(format!("Estimated size: ~{:.1} MB for {}", (vk + ak) * dur / 8.0 / 1000.0, fmt_time(dur))).weak());

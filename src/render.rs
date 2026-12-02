@@ -196,6 +196,10 @@ pub struct RenderSettings {
     pub sidecar_srt: bool,
     /// Export only between the in and out points (when both are set).
     pub use_range: bool,
+    /// Exact output width and height; overrides `short_side` when set.
+    pub custom_size: Option<(u32, u32)>,
+    /// Leave the sound out completely: the video file has no audio track.
+    pub no_audio: bool,
 }
 
 impl Default for RenderSettings {
@@ -217,11 +221,21 @@ impl Default for RenderSettings {
             burn_subs: true,
             sidecar_srt: false,
             use_range: true,
+            custom_size: None,
+            no_audio: false,
         }
     }
 }
 
 impl RenderSettings {
+    /// Output size in pixels: the custom size if one is set, otherwise the project's shape at `short_side`.
+    pub fn out_size(&self, project: &Project) -> (u32, u32) {
+        match self.custom_size {
+            Some((w, h)) => ((w.max(16) / 2 * 2).min(16384), (h.max(16) / 2 * 2).min(16384)),
+            None => project.output_size(self.short_side),
+        }
+    }
+
     /// Keep codec choices valid for the selected container.
     pub fn normalize(&mut self) {
         if !self.container.video_codecs().contains(&self.vcodec) {
@@ -277,6 +291,7 @@ impl ExportPreset {
     pub fn apply(&self, s: &mut RenderSettings) {
         s.container = self.container;
         s.short_side = self.short_side;
+        s.custom_size = None;
         s.fps = self.fps;
         s.vcodec = self.vcodec;
         s.rate_control = self.rate_control;
@@ -1112,11 +1127,16 @@ pub fn encoder_args(s: &RenderSettings, video: bool, audio: bool, faststart: boo
 
 /// Build the complete FFmpeg argument list for the project.
 pub fn build_args(project: &Project, s: &RenderSettings, out: &PathBuf) -> Result<Vec<String>, String> {
+    build_args_raw(project, s, out).map(crate::util::fit_command_line)
+}
+
+/// Like `build_args` but the filter graph stays inline (used to measure sizes).
+pub fn build_args_raw(project: &Project, s: &RenderSettings, out: &PathBuf) -> Result<Vec<String>, String> {
     let total = project.duration();
     if total <= 0.0 {
         return Err("The timeline is empty.".to_string());
     }
-    let (rw, rh) = project.output_size(s.short_side);
+    let (rw, rh) = s.out_size(project);
     let fps = s.fps;
 
     let mut args: Vec<String> = ["-y", "-hide_banner", "-v", "error", "-nostdin", "-progress", "pipe:1", "-nostats"]
@@ -1124,13 +1144,20 @@ pub fn build_args(project: &Project, s: &RenderSettings, out: &PathBuf) -> Resul
         .map(|x| x.to_string())
         .collect();
 
-    let opts = GraphOpts { loudnorm: if s.loudnorm { Some(s.lufs) } else { None }, subs: s.burn_subs };
-    let (inputs, graph, _) = build_graph_ex(project, rw, rh, fps, true, true, &opts);
+    let audio = !s.no_audio;
+    let opts = GraphOpts { loudnorm: if s.loudnorm && audio { Some(s.lufs) } else { None }, subs: s.burn_subs };
+    let (inputs, graph, _) = build_graph_ex(project, rw, rh, fps, true, audio, &opts);
     args.extend(inputs);
     args.extend(["-filter_complex".to_string(), graph]);
-    args.extend(["-map".to_string(), "[vout]".to_string(), "-map".to_string(), "[aout]".to_string()]);
+    args.extend(["-map".to_string(), "[vout]".to_string()]);
+    if audio {
+        args.extend(["-map".to_string(), "[aout]".to_string()]);
+    }
 
-    args.extend(encoder_args(s, true, true, true));
+    args.extend(encoder_args(s, true, audio, true));
+    if !audio {
+        args.push("-an".to_string());
+    }
     args.extend(["-t".to_string(), f(total)]);
     args.push(out.to_string_lossy().into_owned());
     Ok(args)
@@ -1162,15 +1189,96 @@ pub fn measure_loudness(project: &Project) -> Result<Loudness, String> {
         return Err("The timeline is empty.".into());
     }
     let (inputs, graph, _) = build_graph(project, 16, 16, 10, false, true);
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-nostats", "-v", "info"].iter().map(|s| s.to_string()).collect();
+    args.extend(inputs);
+    args.extend(["-filter_complex".to_string(), format!("{graph};[aout]ebur128=peak=true:framelog=quiet[lo]")]);
+    args.extend(["-map", "[lo]", "-f", "null", "-"].iter().map(|s| s.to_string()));
     let out = command("ffmpeg")
-        .args(["-hide_banner", "-nostdin", "-nostats", "-v", "info"])
-        .args(inputs)
-        .args(["-filter_complex", &format!("{graph};[aout]ebur128=peak=true:framelog=quiet[lo]"), "-map", "[lo]", "-f", "null", "-"])
+        .args(crate::util::fit_command_line(args))
         .stdin(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
     let log = String::from_utf8_lossy(&out.stderr).into_owned();
     parse_ebur128(&log).ok_or_else(|| "Could not read the loudness result from FFmpeg.".to_string())
+}
+
+/// How long the command line will be once the filter graph is moved into a file.
+pub fn command_chars_after_graph_file(args: &[String]) -> usize {
+    let mut total = 150;
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "-filter_complex" {
+            skip = true;
+        }
+        total += a.len() + 3;
+    }
+    total
+}
+
+/// `None` when one FFmpeg run is enough. A timeline with hundreds of clips needs one `-i` per clip,
+/// which can exceed Windows' command-line limit even with the graph in a file; then the timeline is
+/// rendered in parts (frame-aligned, as few as possible) and the parts are joined.
+pub fn plan_chunks(project: &Project, s: &RenderSettings, out: &PathBuf) -> Result<Option<Vec<(f64, f64)>>, String> {
+    let limit = crate::util::HARD_LIMIT_CHARS;
+    let whole = build_args_raw(project, s, out)?;
+    if command_chars_after_graph_file(&whole) <= limit {
+        return Ok(None);
+    }
+    let total = project.duration();
+    for k in [2usize, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
+        let parts = crate::farm::split(total, s.fps, k);
+        let fits = parts.iter().all(|(a, b)| build_args_raw(&project.range(*a, *b), s, out).map_or(false, |x| command_chars_after_graph_file(&x) <= limit));
+        if fits {
+            return Ok(Some(parts));
+        }
+    }
+    Err("This timeline has too many clips to render at once. Render it in sections using the in / out points.".to_string())
+}
+
+enum RunEnd {
+    Cancelled,
+    Failed(String),
+}
+
+/// Run one FFmpeg render, reporting progress 0..1.
+fn run_ffmpeg(args: &[String], total_us: f64, cancel: &AtomicBool, on_progress: &dyn Fn(f32)) -> Result<(), RunEnd> {
+    let mut child = command("ffmpeg").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| RunEnd::Failed(format!("Could not start ffmpeg: {e}")))?;
+    let err_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(mut se) = child.stderr.take() {
+        let eb = err_buf.clone();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = se.read_to_string(&mut s);
+            *eb.lock().unwrap() = s;
+        });
+    }
+    if let Some(so) = child.stdout.take() {
+        for line in BufReader::new(so).lines().map_while(Result::ok) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunEnd::Cancelled);
+            }
+            if let Some(v) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = v.trim().parse::<f64>() {
+                    on_progress((us / total_us.max(1.0)).clamp(0.0, 1.0) as f32);
+                }
+            }
+        }
+    }
+    match child.wait() {
+        Ok(st) if st.success() => Ok(()),
+        _ => {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let e = err_buf.lock().unwrap().clone();
+            let tail: String = e.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            Err(RunEnd::Failed(if tail.is_empty() { "ffmpeg failed.".to_string() } else { tail }))
+        }
+    }
 }
 
 pub fn start(ctx: egui::Context, project: Project, settings: RenderSettings) -> (Receiver<RenderMsg>, Arc<AtomicBool>) {
@@ -1186,59 +1294,72 @@ pub fn start(ctx: egui::Context, project: Project, settings: RenderSettings) -> 
         let Some(out) = settings.output.clone() else {
             return send(RenderMsg::Failed("No output file chosen.".to_string()));
         };
-        let args = match build_args(&project, &settings, &out) {
-            Ok(a) => a,
+        let plan = match plan_chunks(&project, &settings, &out) {
+            Ok(p) => p,
             Err(e) => return send(RenderMsg::Failed(e)),
         };
         if settings.sidecar_srt && !project.subtitles.is_empty() {
             let _ = std::fs::write(out.with_extension("srt"), interchange::to_srt(&project.subtitles));
         }
-        let total_us = project.duration() * 1_000_000.0;
-
-        let mut child = match command("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => return send(RenderMsg::Failed(format!("Could not start ffmpeg: {e}"))),
-        };
-
-        let err_buf = Arc::new(Mutex::new(String::new()));
-        if let Some(mut se) = child.stderr.take() {
-            let eb = err_buf.clone();
-            std::thread::spawn(move || {
-                let mut s = String::new();
-                let _ = se.read_to_string(&mut s);
-                *eb.lock().unwrap() = s;
-            });
-        }
-
-        if let Some(so) = child.stdout.take() {
-            for line in BufReader::new(so).lines().map_while(Result::ok) {
-                if cancel_t.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&out);
-                    return send(RenderMsg::Cancelled);
-                }
-                if let Some(v) = line.strip_prefix("out_time_us=") {
-                    if let Ok(us) = v.trim().parse::<f64>() {
-                        send(RenderMsg::Progress((us / total_us).clamp(0.0, 1.0) as f32));
+        match plan {
+            None => {
+                let args = match build_args(&project, &settings, &out) {
+                    Ok(a) => a,
+                    Err(e) => return send(RenderMsg::Failed(e)),
+                };
+                match run_ffmpeg(&args, project.duration() * 1_000_000.0, &cancel_t, &|p| send(RenderMsg::Progress(p))) {
+                    Ok(()) => send(RenderMsg::Done),
+                    Err(RunEnd::Cancelled) => {
+                        let _ = std::fs::remove_file(&out);
+                        send(RenderMsg::Cancelled)
                     }
+                    Err(RunEnd::Failed(e)) => send(RenderMsg::Failed(e)),
                 }
             }
-        }
-
-        match child.wait() {
-            Ok(st) if st.success() => send(RenderMsg::Done),
-            _ => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let e = err_buf.lock().unwrap().clone();
-                let tail: String = e.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-                send(RenderMsg::Failed(if tail.is_empty() { "ffmpeg failed.".to_string() } else { tail }));
+            Some(parts) => {
+                // many clips: render sections one after another, then join them without re-encoding
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let dir = std::env::temp_dir().join("ReelForge").join(format!("chunks_{}_{stamp}", std::process::id()));
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return send(RenderMsg::Failed(format!("Could not create a temporary folder: {e}")));
+                }
+                let n = parts.len();
+                let mut files = vec![];
+                let finish = |dir: &std::path::Path| {
+                    let _ = std::fs::remove_dir_all(dir);
+                };
+                for (i, (a, b)) in parts.iter().enumerate() {
+                    let mut st = settings.clone();
+                    let pf = dir.join(format!("part_{:03}.{}", i + 1, st.container.ext()));
+                    st.output = Some(pf.clone());
+                    st.use_range = false;
+                    let pp = project.range(*a, *b);
+                    let args = match build_args(&pp, &st, &pf) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            finish(&dir);
+                            return send(RenderMsg::Failed(e));
+                        }
+                    };
+                    let base = i as f32 / n as f32;
+                    match run_ffmpeg(&args, pp.duration() * 1_000_000.0, &cancel_t, &|p| send(RenderMsg::Progress((base + p / n as f32) * 0.97))) {
+                        Ok(()) => files.push(pf),
+                        Err(RunEnd::Cancelled) => {
+                            finish(&dir);
+                            return send(RenderMsg::Cancelled);
+                        }
+                        Err(RunEnd::Failed(e)) => {
+                            finish(&dir);
+                            return send(RenderMsg::Failed(format!("Part {} of {n} failed: {e}", i + 1)));
+                        }
+                    }
+                }
+                let r = crate::farm::concat(&files, &out, &dir);
+                finish(&dir);
+                match r {
+                    Ok(()) => send(RenderMsg::Done),
+                    Err(e) => send(RenderMsg::Failed(format!("Joining the parts failed: {e}"))),
+                }
             }
         }
     });

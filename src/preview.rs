@@ -66,10 +66,11 @@ pub fn render_still(project: &Project, t: f64, w: u32, h: u32) -> Option<image::
     win.clips.retain(|c| c.start <= 1e-6);
     let fps = project.fps.clamp(1, 60);
     let (inputs, graph, _) = build_graph(&win, w, h, fps, true, false);
+    let mut args: Vec<String> = ["-v", "error", "-nostdin"].iter().map(|s| s.to_string()).collect();
+    args.extend(inputs);
+    args.extend(["-filter_complex", &graph, "-map", "[vout]", "-sws_flags", "bicubic+accurate_rnd+full_chroma_int", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"].iter().map(|s| s.to_string()));
     let out = command("ffmpeg")
-        .args(["-v", "error", "-nostdin"])
-        .args(inputs)
-        .args(["-filter_complex", &graph, "-map", "[vout]", "-sws_flags", "bicubic+accurate_rnd+full_chroma_int", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .args(crate::util::fit_command_line(args))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

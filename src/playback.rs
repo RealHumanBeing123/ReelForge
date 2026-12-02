@@ -115,7 +115,17 @@ fn spawn_audio_reader(mut child_out: impl Read + Send + 'static, tx: SyncSender<
 
 /// Start playback from timeline time `t0`. Returns an error string if FFmpeg can't start.
 pub fn start(ctx: &egui::Context, project: &Project, t0: f64, audio_out: Option<&OutputStreamHandle>, short_side: u32) -> Result<Playback, String> {
-    let win = project.window_from(t0);
+    let mut win = project.window_from(t0);
+    // A very long timeline needs one input per clip; play only as much as fits one command line.
+    let mut horizon = win.duration();
+    while horizon > 4.0 {
+        let (ins, _, _) = build_graph(&win, 16, 16, project.fps.clamp(1, 60), true, true);
+        if ins.iter().map(|a| a.len() + 3).sum::<usize>() < crate::util::HARD_LIMIT_CHARS - 2_000 {
+            break;
+        }
+        horizon /= 2.0;
+        win = win.truncated(horizon);
+    }
     if win.duration() <= 0.0 {
         return Err("Nothing to play after the playhead.".to_string());
     }
@@ -132,7 +142,7 @@ pub fn start(ctx: &egui::Context, project: &Project, t0: f64, audio_out: Option<
     args.push(fps.to_string());
     args.push("-".to_string());
     let mut video = command("ffmpeg")
-        .args(&args)
+        .args(crate::util::fit_command_line(args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -151,7 +161,7 @@ pub fn start(ctx: &egui::Context, project: &Project, t0: f64, audio_out: Option<
         aargs.extend(ains);
         aargs.extend(["-filter_complex".to_string(), agraph, "-map".to_string(), "[aout]".to_string()]);
         aargs.extend(["-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "-"].iter().map(|s| s.to_string()));
-        if let Ok(mut ac) = command("ffmpeg").args(&aargs).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        if let Ok(mut ac) = command("ffmpeg").args(crate::util::fit_command_line(aargs)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
             if let Some(aout) = ac.stdout.take() {
                 let (atx, arx) = sync_channel::<Vec<i16>>(64);
                 spawn_audio_reader(aout, atx);
